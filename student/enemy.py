@@ -33,8 +33,8 @@ class Enemy:
 
     def to_definition(self) -> EnemyDefinition:
         return EnemyDefinition(
-            self._enemy_id = enemy_id
-            self._position = position
-            self._encounter_penalty = encounter_penalty
+            self._enemy_id = self.__enemy_id,
+            self._position = Position(self.__position.row, self.__position_column),
+            self._encounter_penalty = self.__encounter_penalty,
         )
         
