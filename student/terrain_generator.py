@@ -39,6 +39,7 @@ class TerrainGenerator:
                     start_row = rng.randrange(rows - target + 1)
                     start_col = rng.randrange(columns)
 
+                # Duplicate s variable... 
                 for s in range(target):
                     if direction == "horizontal":
                         floor.add((start_row, start_col + s))
@@ -50,6 +51,14 @@ class TerrainGenerator:
                 if target < 3:
                     continue
 
+                # ....
+                # ###.
+                # ....
+                # .###
+                # ....
+                # Bent Path but may not be generated on this algorithm
+                # Advance requirement...
+                
                 for a_try in range(2, target):
                     b_try = target - a_try + 1
                     for h_try in (True, False):
@@ -163,5 +172,3 @@ class TerrainGenerator:
             return Terrain(terrain_rows)
         
         raise GenerationFailure("TerrainGenerator", "no valid terrain within max_attempts")
-
-            
