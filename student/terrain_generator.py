@@ -39,7 +39,6 @@ class TerrainGenerator:
                     start_row = rng.randrange(rows - target + 1)
                     start_col = rng.randrange(columns)
 
-                # Duplicate s variable... 
                 for s in range(target):
                     if direction == "horizontal":
                         floor.add((start_row, start_col + s))
@@ -47,70 +46,92 @@ class TerrainGenerator:
                         floor.add((start_row + s, start_col))
 
             elif topology == TerrainTopology.BENT_PATH:
-                options = []
                 if target < 3:
                     continue
 
-                # ....
-                # ###.
-                # ....
-                # .###
-                # ....
-                # Bent Path but may not be generated on this algorithm
-                # Advance requirement...
-                
-                for a_try in range(2, target):
-                    b_try = target - a_try + 1
-                    for h_try in (True, False):
-                        if h_try:
-                            w, h = a_try, b_try
+                cells = None
+                widths = list(range(2, columns + 1))
+                rng.shuffle(widths)
+                for w in widths:
+                    path = []
+                    y = 0
+                    left_to_right = True
+                    end_x = 0
+                    while len(path) < target and y < rows:
+                        if y % 2 == 0:
+                            run = range(w) if left_to_right else range(w - 1, -1, -1)
+                            for x in run:
+                                if len(path) < target:
+                                    path.append((y, x))
+                            end_x = (w - 1) if left_to_right else 0
+                            left_to_right = not left_to_right
                         else:
-                            w, h = b_try, a_try
-                        if w <= columns and h <= rows:
-                            options.append((a_try, h_try))
-                if not options:
-                    continue
+                            path.append((y, end_x))
+                        y += 1
+                    if len(path) == target:
+                        turns = 0
+                        for i in range(2, len(path)):
+                            s1 = (path[i - 1][0] - path[i - 2][0], path[i - 1][1] - path[i - 2][1])
+                            s2 = (path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1])
+                            if s1 != s2:
+                                turns += 1
+                        if turns >= 2:
+                            cells = path
+                            break
 
-                a, horizontal = rng.choice(options)
-                b = target - a + 1
-                step1 = rng.choice([1, -1])
-                step2 = rng.choice([1, -1])
-
-                if horizontal:
-                    dr1, dc1 = 0, step1
-                    dr2, dc2 = step2, 0
-                    col_n, col_s = a, step1
-                    row_n, row_s = b, step2
+                if cells is not None:
+                    dr = rng.randrange(rows - max(r for r, c in cells))
+                    dc = rng.randrange(columns - max(c for r, c in cells))
+                    floor = {(r + dr, c + dc) for r, c in cells}
                 else:
-                    dr1, dc1 = step1, 0
-                    dr2, dc2 = 0, step2
-                    row_n, row_s = a, step1
-                    col_n, col_s = b, step2
+                    options = []
+                    for a_try in range(2, target):
+                        b_try = target - a_try + 1
+                        for h_try in (True, False):
+                            if h_try:
+                                bw, bh = a_try, b_try
+                            else:
+                                bw, bh = b_try, a_try
+                            if bw <= columns and bh <= rows:
+                                options.append((a_try, h_try))
+                    if not options:
+                        continue
 
-                if col_s == 1:
-                    c = rng.randrange(columns - col_n + 1)
-                else:
-                    c = rng.randrange(col_n - 1, columns)
+                    a, horizontal = rng.choice(options)
+                    b = target - a + 1
+                    step1 = rng.choice([1, -1])
+                    step2 = rng.choice([1, -1])
 
-                if row_s == 1:
-                    r = rng.randrange(rows - row_n + 1)
-                else:
-                    r = rng.randrange(row_n - 1, rows)
+                    if horizontal:
+                        dr1, dc1 = 0, step1
+                        dr2, dc2 = step2, 0
+                        col_n, col_s = a, step1
+                        row_n, row_s = b, step2
+                    else:
+                        dr1, dc1 = step1, 0
+                        dr2, dc2 = 0, step2
+                        row_n, row_s = a, step1
+                        col_n, col_s = b, step2
 
-                floor.add((r, c))
+                    if col_s == 1:
+                        c = rng.randrange(columns - col_n + 1)
+                    else:
+                        c = rng.randrange(col_n - 1, columns)
 
-                for s in range(a - 1):
-                    r += dr1
-                    c += dc1
+                    if row_s == 1:
+                        r = rng.randrange(rows - row_n + 1)
+                    else:
+                        r = rng.randrange(row_n - 1, rows)
+
                     floor.add((r, c))
-
-                for s in range(b - 1):
-                    r += dr2
-                    c += dc2
-                    floor.add((r, c))
-
-                if not all(0 <= fr < rows and 0 <= fc < columns for fr, fc in floor):
-                    continue
+                    for _ in range(a - 1):
+                        r += dr1
+                        c += dc1
+                        floor.add((r, c))
+                    for _ in range(b - 1):
+                        r += dr2
+                        c += dc2
+                        floor.add((r, c))
 
             elif topology == TerrainTopology.BRANCHING_TREE:
                 if target < 1:
@@ -172,3 +193,5 @@ class TerrainGenerator:
             return Terrain(terrain_rows)
         
         raise GenerationFailure("TerrainGenerator", "no valid terrain within max_attempts")
+
+            

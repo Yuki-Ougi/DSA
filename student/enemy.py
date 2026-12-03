@@ -30,11 +30,3 @@ class Enemy:
     @property
     def encounter_penalty(self) -> int:
         return self._encounter_penalty
-
-    def to_definition(self) -> EnemyDefinition:
-        return EnemyDefinition(
-            enemy_id = self.__enemy_id,
-            position = Position(self.__position.row, self.__position_column),
-            encounter_penalty = self.__encounter_penalty,
-        )
-        

@@ -4,12 +4,11 @@ from src.api import CharacterDefinition
 
 class Character:
     """Character(agent_id); expose a read-only str agent_id property."""
-    __slots__ = ("_agent_id",)
-
 
     def __init__(self, agent_id: str) -> None:
-        self._agent_id = CharacterDefinition(agent_id).agent_id
-
+        if not isinstance(agent_id, str) or not agent_id.strip():
+            raise ValueError("agent_id must be a non-empty string")
+        self._agent_id = agent_id
 
     @property
     def agent_id(self) -> str:
