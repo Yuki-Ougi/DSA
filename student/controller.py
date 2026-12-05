@@ -12,7 +12,6 @@ MOVES = {
 
 class AgentController:
     """A new controller is constructed for each run; arrival still needs EXIT."""
-
     def __init__(self) -> None:
         pass
 
@@ -21,6 +20,7 @@ class AgentController:
         level = state.level
         exit_pos = level.exit
         here_t = (here.row, here.column)
+        exit_t = (exit_pos.row, exit_pos.column)
 
         statics = {}
         has_patrol = False
@@ -31,25 +31,45 @@ class AgentController:
                 statics[(obs.position.row, obs.position.column)] = obs.enemy_id
         penalties = {e.enemy_id: e.encounter_penalty for e in level.enemies}
 
-        patrol_now = self._patrol_cells(state, 1) if has_patrol else set()
+        if has_patrol:
+            patrol_now = self._patrol_cells(state, 1)
+            for art in level.artifacts:
+                if (art.artifact_id not in state.collected_artifact_ids
+                        and art.position == here
+                        and art.value > state.deduction_rate
+                        and here_t not in patrol_now):
+                    return WorldAction(WorldActionType.COLLECT, target_id=art.artifact_id)
+            if here == exit_pos:
+                return WorldAction(WorldActionType.EXIT)
+            action = self._timed_route(state, here_t, exit_t, statics, penalties)
+            return action if action is not None else WorldAction.wait()
 
-        for art in level.artifacts:
-            if (art.artifact_id not in state.collected_artifact_ids
-                    and art.position == here
-                    and art.value > state.deduction_rate
-                    and here_t not in patrol_now):
-                return WorldAction(WorldActionType.COLLECT, target_id=art.artifact_id)
+        target = exit_pos
+        dist_here = self._costs(state, here_t, statics, penalties, False)
+        direct = dist_here.get(exit_t)
+        if direct is not None:
+            dist_exit = self._costs(state, exit_t, statics, penalties, True)
+            best = None
+            for art in level.artifacts:
+                if art.artifact_id in state.collected_artifact_ids:
+                    continue
+                a = (art.position.row, art.position.column)
+                if a not in dist_here or a not in dist_exit:
+                    continue
+                extra = dist_here[a] + 1 + dist_exit[a] - direct
+                gain = art.value - state.deduction_rate * extra
+                if gain > 0 and (best is None or gain > best[0]):
+                    best = (gain, art)
+            if best is not None:
+                art = best[1]
+                if art.position == here:
+                    return WorldAction(WorldActionType.COLLECT, target_id=art.artifact_id)
+                target = art.position
 
         if here == exit_pos:
             return WorldAction(WorldActionType.EXIT)
 
-        if has_patrol:
-            action = self._timed_route(state, here_t,
-                                       (exit_pos.row, exit_pos.column),
-                                       statics, penalties)
-            return action if action is not None else WorldAction.wait()
-
-        path = self._route(state, here, exit_pos, statics, penalties)
+        path = self._route(state, here, target, statics, penalties)
         if path is None or len(path) < 2:
             return WorldAction.wait()
         nxt = path[1]
@@ -61,8 +81,31 @@ class AgentController:
         d = (nxt.row - here.row, nxt.column - here.column)
         return WorldAction(MOVES[d])
 
+    def _costs(self, state, source, enemies, penalties, reverse):
+        terrain = state.terrain
+
+        def cell_cost(c):
+            if c in enemies:
+                return 2 + penalties.get(enemies[c], 0)
+            return 1
+
+        dist = {source: 0}
+        pq = [(0, source)]
+        while pq:
+            d, cur = heapq.heappop(pq)
+            if d > dist[cur]:
+                continue
+            for dr, dc in MOVES:
+                n = (cur[0] + dr, cur[1] + dc)
+                if not terrain.is_traversable(Position(*n)):
+                    continue
+                nd = d + cell_cost(cur if reverse else n)
+                if nd < dist.get(n, float("inf")):
+                    dist[n] = nd
+                    heapq.heappush(pq, (nd, n))
+        return dist
+
     def _patrol_cells(self, state, k):
-        """Cells occupied by patrols k accepted actions from now."""
         defs = {p.enemy_id: p for p in state.level.patrols}
         cells = set()
         for obs in state.enemy_observations:
@@ -87,12 +130,10 @@ class AgentController:
             cost, k, cell = heapq.heappop(pq)
             if cost > best.get((cell, k), float("inf")):
                 continue
-            # reached the exit with one turn left for EXIT
             if cell == goal and k + 1 <= horizon and (cell, k) in first:
                 return first[(cell, k)]
 
             options = []
-            # wait in place
             if k + 1 <= horizon and cell not in patrols[k + 1]:
                 options.append((cell, k + 1, 1, WorldAction.wait()))
             for (dr, dc), move in MOVES.items():
@@ -100,7 +141,6 @@ class AgentController:
                 if not terrain.is_traversable(Position(*n)):
                     continue
                 if n in statics:
-                    # engage (1 turn, stay), then step in (1 turn)
                     if (k + 2 <= horizon and cell not in patrols[k + 1]
                             and n not in patrols[k + 2]):
                         extra = 2 + penalties.get(statics[n], 0)
@@ -114,7 +154,7 @@ class AgentController:
                 nc = cost + step_cost
                 if nc < best.get((n, nk), float("inf")):
                     best[(n, nk)] = nc
-                    first[(n, nk)] = first.get((cell, k), act) if (cell, k) in first else act
+                    first[(n, nk)] = first[(cell, k)] if (cell, k) in first else act
                     heapq.heappush(pq, (nc, nk, n))
         return None
 
