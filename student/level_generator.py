@@ -15,6 +15,16 @@ class LevelGenerator:
         self._terrain_generator = terrain_generator
 
     def generate_level(self, specification: LevelSpecification, seed: int) -> LevelDefinition:
+        import traceback
+        try:
+            return self._generate(specification, seed)
+        except GenerationFailure:
+            raise
+        except Exception:
+            traceback.print_exc()
+            raise
+
+    def _generate(self, specification, seed):
         rng = random.Random(seed)
         terrain_spec = specification.terrain_spec
         for attempt in range(specification.max_attempts):
@@ -51,24 +61,27 @@ class LevelGenerator:
             return None
 
         leaf_only = spec.terrain_spec.topology == TerrainTopology.BRANCHING_TREE
-        starts = list(floor)
-        rng.shuffle(starts)
-
-        for s in starts:
+        cache = {}
+        pairs = []
+        for s in floor:
             if leaf_only and len(adj[s]) != 1:
                 continue
-            dist, parent = self._bfs(adj, s)
-            exits = [
-                c for c, d in sorted(dist.items())
-                if c != s
-                and spec.min_route_moves <= d <= spec.max_route_moves
-                and (not leaf_only or len(adj[c]) == 1)
-            ]
-            rng.shuffle(exits)
-            for e in exits:
+            cache[s] = self._bfs(adj, s)
+            dist = cache[s][0]
+            for c, d in dist.items():
+                if (c != s
+                        and spec.min_route_moves <= d <= spec.max_route_moves
+                        and (not leaf_only or len(adj[c]) == 1)):
+                    pairs.append((d, s, c))
+        rng.shuffle(pairs)
+        pairs.sort(key=lambda p: -p[0])
+
+        for strict in (True, False):
+            for d, s, e in pairs:
+                parent = cache[s][1]
                 if spec.require_alternate_path and not self._has_alternate(adj, parent, s, e):
                     continue
-                level = self._place(spec, seed, terrain, floor, s, e, rng)
+                level = self._place(spec, seed, terrain, floor, adj, parent, s, e, rng, strict)
                 if level is not None:
                     return level
         return None
@@ -104,17 +117,83 @@ class LevelGenerator:
                         queue.append(n)
         return False
 
-    def _place(self, spec, seed, terrain, floor, s, e, rng):
+    def _vertex_cut(self, adj, s, e):
+        if e in adj[s]:
+            return 10 ** 6, []
+        big = 10 ** 6
+        cap = {}
+        graph = {}
+
+        def add(u, v, c):
+            cap[(u, v)] = cap.get((u, v), 0) + c
+            cap.setdefault((v, u), 0)
+            graph.setdefault(u, []).append(v)
+            graph.setdefault(v, []).append(u)
+
+        for cell in adj:
+            add((cell, 0), (cell, 1), big if cell == s or cell == e else 1)
+            for n in adj[cell]:
+                add((cell, 1), (n, 0), big)
+
+        source = (s, 1)
+        sink = (e, 0)
+        flow = 0
+        while True:
+            prev = {source: None}
+            queue = deque([source])
+            while queue and sink not in prev:
+                u = queue.popleft()
+                for v in graph[u]:
+                    if v not in prev and cap[(u, v)] > 0:
+                        prev[v] = u
+                        queue.append(v)
+            if sink not in prev:
+                break
+            v = sink
+            while prev[v] is not None:
+                u = prev[v]
+                cap[(u, v)] -= 1
+                cap[(v, u)] += 1
+                v = u
+            flow += 1
+
+        cut = [cell for cell in adj if (cell, 0) in prev and (cell, 1) not in prev]
+        return flow, cut
+
+    def _place(self, spec, seed, terrain, floor, adj, parent, s, e, rng, strict):
+        path = [e]
+        while path[-1] != s:
+            path.append(parent[path[-1]])
+        path.reverse()
+        interior = path[1:-1]
+
+        enemy_cells = []
+        if spec.enemy_count > 0:
+            flow, cut = self._vertex_cut(adj, s, e)
+            if flow <= spec.enemy_count:
+                enemy_cells = list(cut)
+            elif strict:
+                return None
+            else:
+                shuffled = list(interior)
+                rng.shuffle(shuffled)
+                enemy_cells = shuffled[:spec.enemy_count]
+
+            extras = [c for c in interior if c not in enemy_cells]
+            rng.shuffle(extras)
+            enemy_cells = enemy_cells + extras[:spec.enemy_count - len(enemy_cells)]
+
         if spec.allow_entities_on_endpoints:
             pool = list(floor)
         else:
             pool = [c for c in floor if c != s and c != e]
-        need = spec.artifact_count + spec.enemy_count
-        if len(pool) < need:
+        pool = [c for c in pool if c not in enemy_cells]
+        missing = spec.enemy_count - len(enemy_cells)
+        if len(pool) < missing + spec.artifact_count:
             return None
         rng.shuffle(pool)
-        artifact_cells = pool[:spec.artifact_count]
-        enemy_cells = pool[spec.artifact_count:need]
+        enemy_cells = enemy_cells + pool[:missing]
+        artifact_cells = pool[missing:missing + spec.artifact_count]
 
         artifacts = tuple(
             to_artifact_definition(
