@@ -3,10 +3,11 @@
 Highlights
 - Cyclic support: endpoints are preferred on a real loop (two different routes exist), so
   "cyclic path" and "short route with enemy vs longer route without" worlds are exercised.
-- require_alternate_path is answered in O(1) using bridge detection (2-edge-connected parts),
-  instead of re-running a BFS per path edge for every candidate pair.
+- require_alternate_path is answered in O(1) using bridge detection (2-edge-connected parts).
 - Enemy placement: on a one-way route enemies cut the route; on a loop they sit on the shortest
   route so the explorer has a real "fight vs detour" choice.
+- Enemies are NEVER placed on the start tile or next to it (MIN_ENEMY_START_DIST).
+- Exactly spec.enemy_count enemies are produced, never more.
 - Bounded work: candidate pairs, placement tries and max-flow are capped, so big maps stay fast.
 """
 import random
@@ -22,6 +23,7 @@ MAX_PAIRS = 40000        # cap on candidate (start, exit) pairs per terrain
 MAX_PLACE_TRIES = 3000   # cap on placement attempts in the relaxed pass
 MAX_STRICT_TRIES = 120   # strict (enemy seals route) pass runs a max-flow per try, so keep it small
 BIG = 10 ** 6
+MIN_ENEMY_START_DIST = 2  # enemies must be at least this many moves from the start (2 = not adjacent)
 
 
 class LevelGenerator:
@@ -107,7 +109,7 @@ class LevelGenerator:
         # Longest routes first; on a loop, endpoints that lie on a cycle come first.
         pairs.sort(key=lambda p: (0 if (has_cycle and comp[p[1]] == comp[p[2]]) else 1, -p[0]))
 
-        trees = {}
+        trees = {}  # start -> (dist, parent)
         for strict in (True, False):
             tries = 0
             limit = MAX_STRICT_TRIES if (strict and spec.enemy_count > 0) else MAX_PLACE_TRIES
@@ -118,8 +120,9 @@ class LevelGenerator:
                 if s not in trees:
                     if len(trees) > 64:
                         trees.clear()
-                    trees[s] = self._bfs(adj, s)[1]
-                level = self._place(spec, seed, terrain, floor, adj, trees[s], s, e, rng, strict)
+                    trees[s] = self._bfs(adj, s)
+                dist, parent = trees[s]
+                level = self._place(spec, seed, terrain, floor, adj, dist, parent, s, e, rng, strict)
                 if level is not None:
                     return level
         return None
@@ -195,9 +198,10 @@ class LevelGenerator:
         has_cycle = edges - len(adj) + roots > 0
         return comp, has_cycle
 
-    def _vertex_cut(self, adj, s, e, limit):
-        """Min number of cells (not s, e) separating s from e, plus one such cut.
+    def _vertex_cut(self, adj, s, e, limit, protected=frozenset()):
+        """Min number of cells (not s, e, nor in `protected`) separating s from e, plus one cut.
 
+        `protected` cells get unlimited capacity, so they can never be part of the cut.
         Stops early once the flow exceeds `limit` (returns flow, [] then).
         """
         if e in adj[s]:
@@ -206,13 +210,15 @@ class LevelGenerator:
         graph = {}
 
         def add(u, v, c):
+            if (u, v) not in cap and (v, u) not in cap:  # register each edge once (no duplicates)
+                graph.setdefault(u, []).append(v)
+                graph.setdefault(v, []).append(u)
             cap[(u, v)] = cap.get((u, v), 0) + c
             cap.setdefault((v, u), 0)
-            graph.setdefault(u, []).append(v)
-            graph.setdefault(v, []).append(u)
 
         for cell in adj:
-            add((cell, 0), (cell, 1), BIG if cell == s or cell == e else 1)
+            unlimited = cell == s or cell == e or cell in protected
+            add((cell, 0), (cell, 1), BIG if unlimited else 1)
             for n in adj[cell]:
                 add((cell, 1), (n, 0), BIG)
 
@@ -244,43 +250,64 @@ class LevelGenerator:
         return flow, cut
 
     # ------------------------------------------------------------------ place
-    def _place(self, spec, seed, terrain, floor, adj, parent, s, e, rng, strict):
+    def _place(self, spec, seed, terrain, floor, adj, dist, parent, s, e, rng, strict):
         path = [e]
         while path[-1] != s:
             path.append(parent[path[-1]])
         path.reverse()
         interior = path[1:-1]
 
+        # Start tile and everything too close to it: no enemy may ever stand here.
+        near_start = {c for c, d in dist.items() if d < MIN_ENEMY_START_DIST}
+        near_start.add(s)
+
+        k = spec.enemy_count
         enemy_cells = []
-        if spec.enemy_count > 0:
-            flow, cut = self._vertex_cut(adj, s, e, spec.enemy_count)
-            if flow <= spec.enemy_count:
+        if k > 0:
+            flow, cut = self._vertex_cut(adj, s, e, k, near_start)
+            if flow <= k:
                 # Enemies can seal every route: the explorer must engage.
-                enemy_cells = list(cut)
+                enemy_cells = [c for c in cut if c not in near_start][:k]
             elif strict:
                 return None
             else:
                 # Loop: put enemies on the shortest route so detour vs fight is a real choice.
-                shuffled = list(interior)
-                rng.shuffle(shuffled)
-                enemy_cells = shuffled[:spec.enemy_count]
+                candidates = [c for c in interior if c not in near_start]
+                rng.shuffle(candidates)
+                enemy_cells = candidates[:k]
 
-            extras = [c for c in interior if c not in enemy_cells]
+            chosen = set(enemy_cells)
+            extras = [c for c in interior if c not in near_start and c not in chosen]
             rng.shuffle(extras)
-            enemy_cells = enemy_cells + extras[:spec.enemy_count - len(enemy_cells)]
+            enemy_cells = enemy_cells + extras[:max(0, k - len(enemy_cells))]
 
-        if spec.allow_entities_on_endpoints:
-            pool = list(floor)
-        else:
-            pool = [c for c in floor if c != s and c != e]
+        # Remaining enemies (if the route had too few legal cells) come from legal floor cells.
+        endpoints = {s, e}
         taken = set(enemy_cells)
-        pool = [c for c in pool if c not in taken]
-        missing = spec.enemy_count - len(enemy_cells)
-        if len(pool) < missing + spec.artifact_count:
+        missing = k - len(enemy_cells)
+        if missing > 0:
+            enemy_pool = [
+                c for c in floor
+                if c not in taken
+                and c not in near_start
+                and (spec.allow_entities_on_endpoints or c not in endpoints)
+            ]
+            if len(enemy_pool) < missing:
+                return None
+            rng.shuffle(enemy_pool)
+            enemy_cells = enemy_cells + enemy_pool[:missing]
+        enemy_cells = enemy_cells[:k]  # hard guarantee: never more than requested
+
+        taken = set(enemy_cells)
+        artifact_pool = [
+            c for c in floor
+            if c not in taken
+            and (spec.allow_entities_on_endpoints or c not in endpoints)
+        ]
+        if len(artifact_pool) < spec.artifact_count:
             return None
-        rng.shuffle(pool)
-        enemy_cells = enemy_cells + pool[:missing]
-        artifact_cells = pool[missing:missing + spec.artifact_count]
+        rng.shuffle(artifact_pool)
+        artifact_cells = artifact_pool[:spec.artifact_count]
 
         artifacts = tuple(
             to_artifact_definition(
