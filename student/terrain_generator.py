@@ -194,4 +194,94 @@ class TerrainGenerator:
         
         raise GenerationFailure("TerrainGenerator", "no valid terrain within max_attempts")
 
-            
+"""A cyclic terrain is a closed loop of floor tiles: from any loop tile there are two different
+floor routes to any other loop tile, so the explorer gets a real route choice.
+
+The result is deterministic: it only uses the `rng` it is given (seeded by the caller) and
+iterates over sorted collections, never over raw set order.
+
+Usage inside TerrainGenerator.generate_terrain:
+
+    floor = generate_cyclic_floor(rng, rows, columns, target)
+    if floor is None:
+        continue          # try the next attempt
+"""
+
+DIRS = ((-1, 0), (1, 0), (0, -1), (0, 1))
+
+
+def is_cyclic_topology(topology) -> bool:
+    """True for the cyclic/loop member of TerrainTopology, whatever it is exactly called."""
+    name = str(getattr(topology, "name", topology)).upper()
+    return "CYCL" in name or "LOOP" in name
+
+
+def _ring(top, left, height, width):
+    """Perimeter cells of a height x width rectangle (height, width >= 2)."""
+    cells = set()
+    for r in range(top, top + height):
+        for c in range(left, left + width):
+            if r in (top, top + height - 1) or c in (left, left + width - 1):
+                cells.add((r, c))
+    return cells
+
+
+def _grow(rng, floor, rows, columns, target):
+    """Add cells until `target` is reached, keeping every new cell attached on >= 2 sides.
+
+    A cell with two or more floor neighbours never creates a dead end and never breaks the
+    loop, so the floor always stays cyclic. Returns True when the target size was reached.
+    """
+    while len(floor) < target:
+        candidates = []
+        seen = set()
+        for r, c in sorted(floor):
+            for dr, dc in DIRS:
+                nr, nc = r + dr, c + dc
+                if (nr, nc) in floor or (nr, nc) in seen:
+                    continue
+                seen.add((nr, nc))
+                if not (0 <= nr < rows and 0 <= nc < columns):
+                    continue
+                touching = sum(((nr + er, nc + ec) in floor) for er, ec in DIRS)
+                if touching >= 2:
+                    candidates.append((nr, nc))
+        if not candidates:
+            return False
+        floor.add(rng.choice(sorted(candidates)))
+    return True
+
+
+def generate_cyclic_floor(rng, rows, columns, target):
+    """Return a set of (row, col) floor cells containing a loop, with exactly `target` cells.
+
+    Returns None when no loop of that size fits the grid (the caller should just retry).
+    Shape: a rectangular ring whose perimeter is as close to `target` as possible; leftover
+    cells (needed for odd targets or very large targets) are added as inner/attached cells that
+    keep the loop intact.
+    """
+    if target < 4 or target > rows * columns:
+        return None
+
+    options = []
+    for height in range(2, rows + 1):
+        for width in range(2, columns + 1):
+            perimeter = 2 * (height + width) - 4
+            if perimeter <= target:
+                options.append((target - perimeter, height, width))
+    if not options:
+        return None
+
+    # Prefer rings that need little padding so the loop stays visibly a loop, but keep variety.
+    best = min(extra for extra, _, _ in options)
+    options = [o for o in options if o[0] <= best + 3]
+    options.sort()
+    rng.shuffle(options)  # sorted first => the shuffle is reproducible for a given seed
+
+    for _, height, width in options:
+        top = rng.randrange(rows - height + 1)
+        left = rng.randrange(columns - width + 1)
+        floor = _ring(top, left, height, width)
+        if _grow(rng, floor, rows, columns, target):
+            return floor
+    return None
