@@ -1,5 +1,15 @@
-"""TODO: build a canonical level using the injected terrain generator."""
-import random 
+"""Level generator: builds a complete initial world on top of the injected terrain generator.
+
+Highlights
+- Cyclic support: endpoints are preferred on a real loop (two different routes exist), so
+  "cyclic path" and "short route with enemy vs longer route without" worlds are exercised.
+- require_alternate_path is answered in O(1) using bridge detection (2-edge-connected parts),
+  instead of re-running a BFS per path edge for every candidate pair.
+- Enemy placement: on a one-way route enemies cut the route; on a loop they sit on the shortest
+  route so the explorer has a real "fight vs detour" choice.
+- Bounded work: candidate pairs, placement tries and max-flow are capped, so big maps stay fast.
+"""
+import random
 from collections import deque
 from src.api import (GenerationFailure, LevelDefinition, LevelSpecification, Position, TerrainGeneratorContract, TerrainTopology, to_artifact_definition, to_character_definition, to_enemy_definition)
 from src.student.character import Character
@@ -8,6 +18,12 @@ from src.student.enemy import Enemy
 
 DIRS = ((-1, 0), (1, 0), (0, -1), (0, 1))
 
+MAX_PAIRS = 40000        # cap on candidate (start, exit) pairs per terrain
+MAX_PLACE_TRIES = 3000   # cap on placement attempts in the relaxed pass
+MAX_STRICT_TRIES = 120   # strict (enemy seals route) pass runs a max-flow per try, so keep it small
+BIG = 10 ** 6
+
+
 class LevelGenerator:
     """Use the supplied TerrainGeneratorContract; do not instantiate a replacement."""
 
@@ -15,15 +31,9 @@ class LevelGenerator:
         self._terrain_generator = terrain_generator
 
     def generate_level(self, specification: LevelSpecification, seed: int) -> LevelDefinition:
-        import traceback
-        try:
-            return self._generate(specification, seed)
-        except GenerationFailure:
-            raise
-        except Exception:
-            traceback.print_exc()
-            raise
+        return self._generate(specification, seed)
 
+    # ------------------------------------------------------------------ driver
     def _generate(self, specification, seed):
         rng = random.Random(seed)
         terrain_spec = specification.terrain_spec
@@ -38,6 +48,7 @@ class LevelGenerator:
                 return level
         raise GenerationFailure("LevelGenerator", "no valid level within max_attempts")
 
+    # ---------------------------------------------------------------- assemble
     def _assemble(self, spec, seed, terrain, rng):
         floor = sorted(
             (r, c)
@@ -45,6 +56,8 @@ class LevelGenerator:
             for c in range(terrain.columns)
             if terrain.is_traversable(Position(r, c))
         )
+        if len(floor) < 2:
+            return None
         floor_set = set(floor)
         adj = {
             cell: [
@@ -55,37 +68,63 @@ class LevelGenerator:
             for cell in floor
         }
 
+        # Cheap rejections first.
         if sum(1 for c in floor if len(adj[c]) >= 3) < spec.min_branch_tiles:
             return None
         if sum(1 for c in floor if len(adj[c]) == 1) > spec.max_dead_end_tiles:
             return None
+        needed = spec.enemy_count + spec.artifact_count
+        if not spec.allow_entities_on_endpoints:
+            needed += 2
+        if len(floor) < needed:
+            return None
 
+        comp, has_cycle = self._loop_info(adj)
         leaf_only = spec.terrain_spec.topology == TerrainTopology.BRANCHING_TREE
-        cache = {}
+
+        # Candidate (distance, start, exit) pairs; sources are shuffled so the cap is unbiased.
+        sources = list(floor)
+        rng.shuffle(sources)
         pairs = []
-        for s in floor:
+        for s in sources:
             if leaf_only and len(adj[s]) != 1:
                 continue
-            cache[s] = self._bfs(adj, s)
-            dist = cache[s][0]
+            dist, _ = self._bfs(adj, s)
             for c, d in dist.items():
                 if (c != s
                         and spec.min_route_moves <= d <= spec.max_route_moves
                         and (not leaf_only or len(adj[c]) == 1)):
                     pairs.append((d, s, c))
-        rng.shuffle(pairs)
-        pairs.sort(key=lambda p: -p[0])
+            if len(pairs) >= MAX_PAIRS:
+                break
+        if not pairs:
+            return None
 
+        rng.shuffle(pairs)  # random tie-breaking
+        require_alt = spec.require_alternate_path
+        if require_alt:
+            pairs = [p for p in pairs if comp[p[1]] == comp[p[2]]]
+        # Longest routes first; on a loop, endpoints that lie on a cycle come first.
+        pairs.sort(key=lambda p: (0 if (has_cycle and comp[p[1]] == comp[p[2]]) else 1, -p[0]))
+
+        trees = {}
         for strict in (True, False):
+            tries = 0
+            limit = MAX_STRICT_TRIES if (strict and spec.enemy_count > 0) else MAX_PLACE_TRIES
             for d, s, e in pairs:
-                parent = cache[s][1]
-                if spec.require_alternate_path and not self._has_alternate(adj, parent, s, e):
-                    continue
-                level = self._place(spec, seed, terrain, floor, adj, parent, s, e, rng, strict)
+                if tries >= limit:
+                    break
+                tries += 1
+                if s not in trees:
+                    if len(trees) > 64:
+                        trees.clear()
+                    trees[s] = self._bfs(adj, s)[1]
+                level = self._place(spec, seed, terrain, floor, adj, trees[s], s, e, rng, strict)
                 if level is not None:
                     return level
         return None
 
+    # ------------------------------------------------------------------ graph
     def _bfs(self, adj, start):
         dist = {start: 0}
         parent = {}
@@ -99,28 +138,70 @@ class LevelGenerator:
                     queue.append(n)
         return dist, parent
 
-    def _has_alternate(self, adj, parent, s, e):
-        path = [e]
-        while path[-1] != s:
-            path.append(parent[path[-1]])
-        for i in range(len(path) - 1):
-            banned = frozenset((path[i], path[i + 1]))
-            seen = {s}
-            queue = deque([s])
+    def _loop_info(self, adj):
+        """Return (component id per cell, graph_has_cycle).
+
+        Component = 2-edge-connected component (cells joined without crossing a bridge).
+        Two cells share a component iff an alternate, edge-disjoint route exists between them.
+        """
+        disc, low = {}, {}
+        bridges = set()
+        timer = 0
+        roots = 0
+        for root in adj:
+            if root in disc:
+                continue
+            roots += 1
+            disc[root] = low[root] = timer
+            timer += 1
+            stack = [(root, None, iter(adj[root]))]
+            while stack:
+                u, p, it = stack[-1]
+                advanced = False
+                for v in it:
+                    if v == p:
+                        continue
+                    if v not in disc:
+                        disc[v] = low[v] = timer
+                        timer += 1
+                        stack.append((v, u, iter(adj[v])))
+                        advanced = True
+                        break
+                    low[u] = min(low[u], disc[v])
+                if not advanced:
+                    stack.pop()
+                    if stack:
+                        parent_cell = stack[-1][0]
+                        low[parent_cell] = min(low[parent_cell], low[u])
+                        if low[u] > disc[parent_cell]:
+                            bridges.add(frozenset((parent_cell, u)))
+
+        comp = {}
+        cid = 0
+        for start in adj:
+            if start in comp:
+                continue
+            comp[start] = cid
+            queue = deque([start])
             while queue:
                 cur = queue.popleft()
-                if cur == e:
-                    return True
                 for n in adj[cur]:
-                    if n not in seen and frozenset((cur, n)) != banned:
-                        seen.add(n)
+                    if n not in comp and frozenset((cur, n)) not in bridges:
+                        comp[n] = cid
                         queue.append(n)
-        return False
+            cid += 1
 
-    def _vertex_cut(self, adj, s, e):
+        edges = sum(len(v) for v in adj.values()) // 2
+        has_cycle = edges - len(adj) + roots > 0
+        return comp, has_cycle
+
+    def _vertex_cut(self, adj, s, e, limit):
+        """Min number of cells (not s, e) separating s from e, plus one such cut.
+
+        Stops early once the flow exceeds `limit` (returns flow, [] then).
+        """
         if e in adj[s]:
-            return 10 ** 6, []
-        big = 10 ** 6
+            return BIG, []
         cap = {}
         graph = {}
 
@@ -131,9 +212,9 @@ class LevelGenerator:
             graph.setdefault(v, []).append(u)
 
         for cell in adj:
-            add((cell, 0), (cell, 1), big if cell == s or cell == e else 1)
+            add((cell, 0), (cell, 1), BIG if cell == s or cell == e else 1)
             for n in adj[cell]:
-                add((cell, 1), (n, 0), big)
+                add((cell, 1), (n, 0), BIG)
 
         source = (s, 1)
         sink = (e, 0)
@@ -156,10 +237,13 @@ class LevelGenerator:
                 cap[(v, u)] += 1
                 v = u
             flow += 1
+            if flow > limit:
+                return flow, []
 
         cut = [cell for cell in adj if (cell, 0) in prev and (cell, 1) not in prev]
         return flow, cut
 
+    # ------------------------------------------------------------------ place
     def _place(self, spec, seed, terrain, floor, adj, parent, s, e, rng, strict):
         path = [e]
         while path[-1] != s:
@@ -169,12 +253,14 @@ class LevelGenerator:
 
         enemy_cells = []
         if spec.enemy_count > 0:
-            flow, cut = self._vertex_cut(adj, s, e)
+            flow, cut = self._vertex_cut(adj, s, e, spec.enemy_count)
             if flow <= spec.enemy_count:
+                # Enemies can seal every route: the explorer must engage.
                 enemy_cells = list(cut)
             elif strict:
                 return None
             else:
+                # Loop: put enemies on the shortest route so detour vs fight is a real choice.
                 shuffled = list(interior)
                 rng.shuffle(shuffled)
                 enemy_cells = shuffled[:spec.enemy_count]
@@ -187,7 +273,8 @@ class LevelGenerator:
             pool = list(floor)
         else:
             pool = [c for c in floor if c != s and c != e]
-        pool = [c for c in pool if c not in enemy_cells]
+        taken = set(enemy_cells)
+        pool = [c for c in pool if c not in taken]
         missing = spec.enemy_count - len(enemy_cells)
         if len(pool) < missing + spec.artifact_count:
             return None
