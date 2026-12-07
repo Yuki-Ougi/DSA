@@ -99,11 +99,16 @@ class TerrainGenerator:
                     continue
 
             elif topology == TerrainTopology.GENERAL:
+                # GENERAL is also the topology used by the cyclic-path worlds.
                 floor = self._general_floor(rng, rows, columns, target, cardinals)
                 if not floor:
                     continue
 
             if not floor:
+                continue
+
+            # Final guard: never return a map outside the requested open-tile range.
+            if not (min_floor <= len(floor) <= max_floor):
                 continue
 
             terrain_rows = tuple(
@@ -277,10 +282,95 @@ class TerrainGenerator:
                         break
                     r_curr, c_curr = nxt
 
-        return path if len(path) >= 3 else None
+        # FIX: a path shorter than `target` would violate min_open_tiles, so reject it.
+        return path if len(path) == target else None
+
+    # ------------------------------------------------------------------ cyclic / general
+    @staticmethod
+    def _ring_cells(top: int, left: int, height: int, width: int) -> set[tuple[int, int]]:
+        cells: set[tuple[int, int]] = set()
+        for r in range(top, top + height):
+            for c in range(left, left + width):
+                if r in (top, top + height - 1) or c in (left, left + width - 1):
+                    cells.add((r, c))
+        return cells
 
     @staticmethod
+    def _grow_attached(
+        rng: random.Random,
+        floor: set[tuple[int, int]],
+        rows: int,
+        columns: int,
+        target: int,
+        cardinals: tuple[tuple[int, int], ...],
+    ) -> bool:
+        """Add tiles that touch >= 2 floor tiles: no new dead ends, the loop stays intact."""
+        while len(floor) < target:
+            seen: set[tuple[int, int]] = set()
+            candidates: list[tuple[int, int]] = []
+            for r, c in sorted(floor):
+                for dr, dc in cardinals:
+                    cell = (r + dr, c + dc)
+                    if cell in floor or cell in seen:
+                        continue
+                    seen.add(cell)
+                    if not (0 <= cell[0] < rows and 0 <= cell[1] < columns):
+                        continue
+                    if sum(((cell[0] + er, cell[1] + ec) in floor) for er, ec in cardinals) >= 2:
+                        candidates.append(cell)
+            if not candidates:
+                return False
+            floor.add(rng.choice(sorted(candidates)))
+        return True
+
+    def _loop_floor(
+        self,
+        rng: random.Random,
+        rows: int,
+        columns: int,
+        target: int,
+        cardinals: tuple[tuple[int, int], ...],
+    ) -> set[tuple[int, int]]:
+        """A clean rectangular loop with exactly `target` tiles, or an empty set.
+
+        The ring whose perimeter is closest to (and not above) `target` is used, so e.g. a
+        3x4 board with 10 open tiles is exactly the 10-tile loop with a 2-tile wall block inside.
+        Leftover tiles are attached on >= 2 sides, so there are no dead ends.
+        """
+        if target < 4:
+            return set()
+
+        rings = []
+        for height in range(2, rows + 1):
+            for width in range(2, columns + 1):
+                perimeter = 2 * (height + width) - 4
+                if perimeter <= target:
+                    rings.append((target - perimeter, height, width))
+        if not rings:
+            return set()
+
+        # Prefer real loops (both sides >= 3) over solid 2xN blocks, then the tightest fit.
+        for group in ([r for r in rings if min(r[1], r[2]) >= 3], [r for r in rings if min(r[1], r[2]) < 3]):
+            if not group:
+                continue
+            group.sort()
+            best = group[0][0]
+            # Mostly the tightest rings; sometimes a looser one for variety (branch tiles).
+            if rng.random() < 0.7:
+                pool = [g for g in group if g[0] == best]
+            else:
+                pool = [g for g in group if g[0] <= best + 4]
+            rng.shuffle(pool)
+            for _, height, width in pool[:12]:
+                top = rng.randrange(rows - height + 1)
+                left = rng.randrange(columns - width + 1)
+                floor = self._ring_cells(top, left, height, width)
+                if self._grow_attached(rng, floor, rows, columns, target, cardinals):
+                    return floor
+        return set()
+
     def _general_floor(
+        self,
         rng: random.Random,
         rows: int,
         columns: int,
@@ -290,10 +380,25 @@ class TerrainGenerator:
         if target < 1 or target > rows * columns:
             return set()
 
+        # 1) Clean loop first (cyclic worlds: two routes, exact tile count, no dead ends).
+        loop = self._loop_floor(rng, rows, columns, target, cardinals)
+        if loop:
+            return loop
+
+        # 2) Fallback: previous behaviour (loop with stubs, or a random blob).
+        return self._general_floor_legacy(rng, rows, columns, target, cardinals)
+
+    @staticmethod
+    def _general_floor_legacy(
+        rng: random.Random,
+        rows: int,
+        columns: int,
+        target: int,
+        cardinals: tuple[tuple[int, int], ...],
+    ) -> set[tuple[int, int]]:
         floor: set[tuple[int, int]] = set()
         protected_walls: set[tuple[int, int]] = set()
 
-        # Feasible perimeter loops (w >= 3, h >= 3) that fit inside rows x columns and target tiles
         feasible_loops = [
             (w, h)
             for w in range(3, columns + 1)
@@ -310,7 +415,6 @@ class TerrainGenerator:
                     if r in (r0, r0 + h - 1) or c in (c0, c0 + w - 1):
                         floor.add((r, c))
                     else:
-                        # Keep interior cells inside the loop as walls so two distinct routes stay visible
                         protected_walls.add((r, c))
         else:
             floor.add((rng.randrange(rows), rng.randrange(columns)))
@@ -326,7 +430,6 @@ class TerrainGenerator:
             if 0 <= nr < rows and 0 <= nc < columns and nxt not in protected_walls:
                 floor.add(nxt)
 
-        # If target still needs more tiles (e.g., protected_walls blocked extra cells), allow them
         tries = 0
         while len(floor) < target and tries < limit:
             tries += 1
@@ -336,4 +439,4 @@ class TerrainGenerator:
             if 0 <= nr < rows and 0 <= nc < columns:
                 floor.add((nr, nc))
 
-        return floor if len(floor) >= target else set()
+        return floor if len(floor) == target else set()
